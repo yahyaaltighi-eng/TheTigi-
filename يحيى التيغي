@@ -1,0 +1,181 @@
+// ==UserScript==
+// @name         مدمج يحيى التيغي المطور - آلي بالكامل V35
+// @namespace    http://tampermonkey.net/
+// @version      35.0
+// @description  دمج تلقائي للصحائف مع نظام تنقل ذكي يعتمد على التوقيت الحقيقي للمنظومة
+// @author       Yahya Al-Tayghi & Gemini
+// @match        *://*.nec.gov.ly/*
+// @require      https://unpkg.com/pdf-lib@1.17.1/dist/pdf-lib.min.js
+// @grant        GM_xmlhttpRequest
+// @connect      nec.gov.ly
+// ==/UserScript==
+
+(function() {
+    'use strict';
+
+    let pdfBuffers = [];
+    let isRunning = false;
+
+    // --- وظائف التنقل المقتبسة من كودك الناجح ---
+
+    function getPRM() {
+        try {
+            return (window.Sys && window.Sys.WebForms && window.Sys.WebForms.PageRequestManager && window.Sys.WebForms.PageRequestManager.getInstance) 
+                ? window.Sys.WebForms.PageRequestManager.getInstance() : null;
+        } catch { return null; }
+    }
+
+    function waitEndRequest(prm, timeoutMs = 20000) {
+        return new Promise((resolve) => {
+            let done = false;
+            const timer = setTimeout(() => { if (!done) { done = true; resolve(); } }, timeoutMs);
+            if (prm) {
+                const handler = function () { if (!done) { done = true; clearTimeout(timer); } prm.remove_endRequest(handler); resolve(); };
+                prm.add_endRequest(handler);
+            } else {
+                setTimeout(() => { if (!done) { done = true; clearTimeout(timer); resolve(); } }, 2000);
+            }
+        });
+    }
+
+    function getNextPageAnchor() {
+        // البحث عن رابط الصفحة التالية في جدول GridViewYPRDataList
+        const grid = document.querySelector('table[id*="GridViewYPRDataList"]');
+        if (!grid) return null;
+        
+        const currentSpan = grid.querySelector('tr td span'); // الرقم الحالي غالباً يكون داخل span
+        if (!currentSpan) return null;
+        
+        const currentPage = parseInt(currentSpan.textContent.trim());
+        const nextNum = currentPage + 1;
+
+        // البحث عن الرابط الذي يحمل الرقم التالي
+        return Array.from(grid.querySelectorAll('a[href*="Page$"]')).find(a => {
+            return a.textContent.trim() === nextNum.toString() || a.getAttribute('href').includes(`Page$${nextNum}`);
+        });
+    }
+
+    // --- واجهة المستخدم الاحترافية (نسخة يحيى التيغي) ---
+
+    const ui = document.createElement('div');
+    ui.style.cssText = "position:fixed; top:20px; left:20px; z-index:999999; width:280px; padding:20px; border-radius:20px; background:rgba(15, 23, 42, 0.95); backdrop-filter:blur(10px); color:#f8fafc; font-family:Arial; direction:rtl; text-align:center; border:1px solid rgba(255,255,255,0.1); box-shadow:0 20px 25px rgba(0,0,0,0.3);";
+    document.body.appendChild(ui);
+
+    const signature = document.createElement('div');
+    signature.style.cssText = "font-size:20px; font-weight:bold; color:#fbbf24; margin-bottom:15px; border-bottom:1px solid rgba(255,255,255,0.1); padding-bottom:10px;";
+    signature.innerText = "مع تحياتي: يحيى التيغي";
+    ui.appendChild(signature);
+
+    const statusText = document.createElement('div');
+    statusText.style.cssText = "font-size:14px; margin-bottom:15px;";
+    statusText.innerHTML = "المجموع: <b id='count' style='color:#22c55e;'>0</b> ملفات";
+    ui.appendChild(statusText);
+
+    const autoBtn = document.createElement('button');
+    autoBtn.innerText = "🚀 بدء السحب الآلي للكل";
+    autoBtn.style.cssText = "width:100%; padding:12px; border-radius:12px; border:none; background:#0284c7; color:white; font-weight:bold; cursor:pointer; margin-bottom:10px;";
+    ui.appendChild(autoBtn);
+
+    const mergeBtn = document.createElement('button');
+    mergeBtn.innerText = "📦 دمج وتحميل الملف";
+    mergeBtn.style.cssText = "width:100%; padding:12px; border-radius:12px; border:none; background:#059669; color:white; font-weight:bold; cursor:pointer; display:none;";
+    ui.appendChild(mergeBtn);
+
+    const progressWrap = document.createElement('div');
+    progressWrap.style.cssText = "width:100%; height:8px; background:#334155; border-radius:10px; margin-top:15px; display:none; overflow:hidden;";
+    const progressBar = document.createElement('div');
+    progressBar.style.cssText = "width:0%; height:100%; background:#38bdf8; transition:0.3s;";
+    progressWrap.appendChild(progressBar);
+    ui.appendChild(progressWrap);
+
+    // --- المنطق البرمجي المدمج ---
+
+    async function capturePage() {
+        const btn = Array.from(document.querySelectorAll('a, button, input'))
+            .find(el => (el.innerText || el.value || "").includes("طباعة صحائف الفترات") && el.offsetParent !== null);
+
+        if (!btn) return false;
+
+        const form = btn.closest('form');
+        const formData = new FormData(form);
+        if (btn.name) formData.append(btn.name, btn.value || "");
+
+        return new Promise((resolve) => {
+            GM_xmlhttpRequest({
+                method: "POST",
+                url: form.action || window.location.href,
+                data: formData,
+                responseType: "arraybuffer",
+                onload: (res) => {
+                    if (res.status === 200 && res.response.byteLength > 5000) {
+                        pdfBuffers.push(res.response);
+                        document.getElementById('count').innerText = pdfBuffers.length;
+                        resolve(true);
+                    } else resolve(false);
+                },
+                onerror: () => resolve(false)
+            });
+        });
+    }
+
+    async function startAutoProcess() {
+        if (isRunning) return;
+        isRunning = true;
+        autoBtn.disabled = true;
+        autoBtn.style.background = "#475569";
+        autoBtn.innerText = "⏳ جاري العمل آلياً...";
+        
+        const prm = getPRM();
+
+        while (isRunning) {
+            // 1. سحب الصفحة الحالية
+            await capturePage();
+            
+            // 2. البحث عن زر التالي
+            const nextLink = getNextPageAnchor();
+            if (nextLink) {
+                nextLink.click();
+                // 3. الانتظار حتى انتهاء طلب الـ AJAX (كما في كودك)
+                await waitEndRequest(prm);
+                await new Promise(r => setTimeout(r, 1000)); // تأخير بسيط للأمان
+            } else {
+                isRunning = false;
+                break;
+            }
+        }
+
+        autoBtn.innerText = "✅ اكتمل السحب آلياً";
+        mergeBtn.style.display = "block";
+    }
+
+    async function mergeAndDownload() {
+        mergeBtn.disabled = true;
+        progressWrap.style.display = "block";
+        const { PDFDocument } = PDFLib;
+        const mergedPdf = await PDFDocument.create();
+
+        for (let i = 0; i < pdfBuffers.length; i++) {
+            progressBar.style.width = Math.round(((i + 1) / pdfBuffers.length) * 100) + "%";
+            const pdf = await PDFDocument.load(pdfBuffers[i]);
+            const pages = await mergedPdf.copyPages(pdf, pdf.getPageIndices());
+            pages.forEach(p => mergedPdf.addPage(p));
+            await new Promise(r => setTimeout(r, 50));
+        }
+
+        const bytes = await mergedPdf.save();
+        const blob = new Blob([bytes], { type: 'application/pdf' });
+        const link = document.createElement('a');
+        link.href = URL.createObjectURL(blob);
+        link.download = `دمج_يحيى_التيغي_آلي_${Date.now()}.pdf`;
+        link.click();
+        
+        autoBtn.disabled = false;
+        autoBtn.style.background = "#0284c7";
+        autoBtn.innerText = "🚀 بدء السحب الآلي للكل";
+    }
+
+    autoBtn.addEventListener('click', startAutoProcess);
+    mergeBtn.addEventListener('click', mergeAndDownload);
+
+})();
+
